@@ -1,0 +1,109 @@
+// server.js
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.json());
+
+// Enkel in-memory storage (ej för produktion)
+let games = {}; // gameId -> { hostId, questions, current, players: {socketId: {name,score,answer}} }
+
+function createGame(questions = []) {
+  const id = Math.random().toString(36).slice(2,8);
+  games[id] = {
+    hostId: null,
+    questions,
+    current: -1,
+    players: {}
+  };
+  return id;
+}
+
+// Example route to create a game with default questions (or POST your questions)
+app.post('/create', (req, res) => {
+  const questions = req.body.questions || [
+    { q: "Vilken är Sveriges huvudstad?", choices: ["Göteborg","Malmö","Stockholm","Uppsala"], answer: 2 },
+    { q: "Vad är 7 * 8?", choices: ["54","56","64","48"], answer: 1 }
+  ];
+  const id = createGame(questions);
+  res.json({ gameId: id });
+});
+
+io.on('connection', (socket) => {
+  console.log('connected', socket.id);
+
+  socket.on('host-join', ({ gameId, name }) => {
+    const g = games[gameId];
+    if (!g) return socket.emit('error-msg','Ingen sådan spelkod');
+    g.hostId = socket.id;
+    socket.join(gameId);
+    socket.emit('host-joined', { gameId, questionsCount: g.questions.length });
+  });
+
+  socket.on('player-join', ({ gameId, name }) => {
+    const g = games[gameId];
+    if (!g) return socket.emit('error-msg','Ogiltig spelkod');
+    g.players[socket.id] = { name: name || 'Deltagare', score:0, answer: null };
+    socket.join(gameId);
+    io.to(gameId).emit('players-updated', Object.values(g.players).map(p=>({name:p.name,score:p.score})));
+  });
+
+  socket.on('start-question', ({ gameId }) => {
+    const g = games[gameId];
+    if (!g || socket.id !== g.hostId) return;
+    g.current++;
+    if (g.current >= g.questions.length) {
+      io.to(gameId).emit('game-over', {});
+      return;
+    }
+    // reset answers
+    Object.values(g.players).forEach(p => p.answer = null);
+    const q = g.questions[g.current];
+    io.to(gameId).emit('question', { index: g.current, q: q.q, choices: q.choices });
+  });
+
+  socket.on('submit-answer', ({ gameId, choice }) => {
+    const g = games[gameId];
+    if (!g) return;
+    const player = g.players[socket.id];
+    if (!player) return;
+    player.answer = choice;
+    // optional: acknowledge
+    socket.emit('answer-received', { ok:true });
+  });
+
+  socket.on('reveal-answer', ({ gameId }) => {
+    const g = games[gameId];
+    if (!g || socket.id !== g.hostId) return;
+    const q = g.questions[g.current];
+    // grade and update scores
+    for (const [sid, p] of Object.entries(g.players)) {
+      if (p.answer === q.answer) p.score += 100; // exempelpoäng
+    }
+    const playersSummary = Object.values(g.players).map(p=>({ name: p.name, score: p.score, answer: p.answer }));
+    io.to(gameId).emit('reveal', { answer: q.answer, players: playersSummary });
+  });
+
+  socket.on('disconnect', () => {
+    // cleanup: remove from any game players
+    for (const [gameId, g] of Object.entries(games)) {
+      if (g.hostId === socket.id) {
+        // end game
+        io.to(gameId).emit('host-disconnected');
+        delete games[gameId];
+      } else if (g.players[socket.id]) {
+        delete g.players[socket.id];
+        io.to(gameId).emit('players-updated', Object.values(g.players).map(p=>({name:p.name,score:p.score})));
+      }
+    }
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Server listening on http://localhost:${PORT}`));
